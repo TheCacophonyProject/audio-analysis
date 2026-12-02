@@ -8,12 +8,13 @@ import json
 import audioread.ffdec  # Use ffmpeg decoder
 import math
 from custommel import mel_spec
+from mellayers import load_raw_samples
 import cv2
 
 CALL_LENGTH = 1
 
 DEFAULT_SPECIES = ["kiwi", "whistler", "morepork"]
-NON_BIRD = ["human", "noise", "insect"]
+NON_BIRD = ["human", "noise", "insect", "animal"]
 SPECIFIC_NOISE = ["insect"]
 
 DEFAULT_BIRDS = ["bird"]
@@ -309,13 +310,33 @@ def load_model(model_path, meta):
         #     with open(meta_file, "r") as f:
         #         meta = json.load(f)
 
+        model_path = Path(model_path)
+        # raw audio in, the model makes its own mel
+        mel_in_model = meta.get("mel_in_model", False)
+        if mel_in_model:
+            from mellayers import CUSTOM_OBJECTS
+
+            if meta.get("pcen", False):
+                raise ValueError(f"{model_path} uses PCEN, which isn't supported")
+            logging.info("Loading %s, raw audio input", str(model_path))
+            # keras uses a registered class (MagTransform above has the same
+            # name) before load_model's custom_objects, so register these
+            # while loading and put the old ones back after
+            registered = tf.keras.utils.get_custom_objects()
+            saved = {k: registered[k] for k in CUSTOM_OBJECTS if k in registered}
+            registered.update(CUSTOM_OBJECTS)
+            try:
+                return tf.keras.models.load_model(str(model_path), compile=False)
+            finally:
+                for k in CUSTOM_OBJECTS:
+                    registered.pop(k, None)
+                registered.update(saved)
         # tensorflow being difficult about custom layers
         if meta.get("magv2", True):
             from magtransformv2 import MagTransform
         else:
             from magtransform import MagTransform
 
-        model_path = Path(model_path)
         logging.info("Loading %s", str(model_path))
         model = tf.keras.models.load_model(
             str(model_path),
@@ -468,6 +489,8 @@ def classify(file, models, analyse_tracks, meta_data=None):
 
         ebird_ids = meta.get("ebird_ids")
         labels = meta.get("labels")
+        # the model's outputs, original_thresholds are keyed by these
+        model_ebird_labels = meta.get("ebird_labels", labels)
         multi_label = meta.get("multi_label")
         segment_length = meta.get("segment_length", 3)
         segment_stride = meta.get("segment_stride", 1.5)
@@ -491,11 +514,34 @@ def classify(file, models, analyse_tracks, meta_data=None):
         # bird_thresh = meta.get("bird_thresh", 0.5)
         n_fft = meta.get("n_fft", 4096)
         pre_model = meta.get("pre_model", False)
+        # raw audio in, the model makes its own mel
+        mel_in_model = meta.get("mel_in_model", False)
+        # tag a track bird when no bird label passes its threshold but at
+        # least bird_min_labels bird labels score bird_min_score
+        # (freezemodel.py), a bird is there but the model isn't sure which.
+        # Multi label models only, 0 turns it off
+        bird_min_labels = meta.get("bird_min_labels", 2)
+        bird_min_score = meta.get("bird_min_score", 0.2)
         bird_labels.update(model_bird_labels)
         if n_fft is None:
             n_fft = 4096
         normalize = meta.get("normalize", True)
-        if model_name == "embeddings":
+        # per label thresholds (freezemodel.py makes them from the
+        # validation set's original_thresholds), a flat "threshold" in the
+        # metadata overrides them
+        label_thresholds = None
+        if meta.get("threshold") is None and meta.get("thresholds"):
+            label_thresholds = meta["thresholds"]
+            prob_thresh = 0.5
+        if mel_in_model:
+            # 3s windows of raw audio, the overlap the training's predicttracks uses
+            input_samples = predict_models[0][0].input_shape[1]
+            raw_length = input_samples / sr
+            raw_stride = raw_length - meta.get("window_overlap", 1.0)
+            data = load_raw_samples(
+                frames, sr, tracks, raw_length, raw_stride, fmin, fmax
+            )
+        elif model_name == "embeddings":
             data = chirp_embeddings(file, tracks, segment_stride)
         else:
             if track_data is None:
@@ -536,7 +582,7 @@ def classify(file, models, analyse_tracks, meta_data=None):
         for d, t in zip(data, tracks):
             if len(d) == 0:
                 continue
-            if "efficientnet" in model_name.lower():
+            if "efficientnet" in model_name.lower() and not mel_in_model:
                 d = np.repeat(d, 3, -1)
 
             all_predictions = []
@@ -559,12 +605,36 @@ def classify(file, models, analyse_tracks, meta_data=None):
             for i, p in enumerate(prediction):
                 if max_p is None or p > max_p[1]:
                     max_p = (i, p)
-                if p >= prob_thresh:
+                label_thresh = prob_thresh
+                if label_thresholds is not None:
+                    label_thresh = label_thresholds.get(
+                        model_ebird_labels[i], prob_thresh
+                    )
+                if p >= label_thresh:
                     ebird_id = None
                     if ebird_ids is not None:
                         ebird_id = ebird_ids[i]
                     result.add_prediction(
-                        labels[i], p, ebird_id, clarity, threshold_used=prob_thresh
+                        labels[i], p, ebird_id, clarity, threshold_used=label_thresh
+                    )
+
+            if bird_min_labels and multi_label:
+                named_bird = any(
+                    p.what not in NON_BIRD and p.what != "bird"
+                    for p in result.predictions
+                )
+                bird_scores = [
+                    p
+                    for p, label in zip(prediction, labels)
+                    if label not in NON_BIRD and label != "bird" and p >= bird_min_score
+                ]
+                if not named_bird and len(bird_scores) >= bird_min_labels:
+                    result.add_prediction(
+                        "bird",
+                        float(max(bird_scores)),
+                        None,
+                        clarity,
+                        threshold_used=bird_min_score,
                     )
 
             if len(result.predictions) == 0:
