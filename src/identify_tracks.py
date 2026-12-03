@@ -535,11 +535,11 @@ def classify(file, models, analyse_tracks, meta_data=None):
             prob_thresh = 0.5
         if mel_in_model:
             # 3s windows of raw audio, the overlap the training's predicttracks uses
-            input_samples = predict_models[0][0].input_shape[1]
-            raw_length = input_samples / sr
-            raw_stride = raw_length - meta.get("window_overlap", 1.0)
+            # not raw_length, that's the recording length classify returns
+            window_length = predict_models[0][0].input_shape[1] / sr
+            window_stride = window_length - meta.get("window_overlap", 1.0)
             data = load_raw_samples(
-                frames, sr, tracks, raw_length, raw_stride, fmin, fmax
+                frames, sr, tracks, window_length, window_stride, fmin, fmax
             )
         elif model_name == "embeddings":
             data = chirp_embeddings(file, tracks, segment_stride)
