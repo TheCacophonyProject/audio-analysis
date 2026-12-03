@@ -26,10 +26,9 @@ def parse_args():
 
     args = parser.parse_args()
     if args.bird_model is None or len(args.bird_model) == 0:
-        args.bird_model = [
-            "/models/pre-model/audioModel.keras",
-            "/models/bird-model-v2m/audioModel.keras",
-        ]
+        # the pre model (noise / human first pass) is no longer run by
+        # default, pass it with --bird-model to use it
+        args.bird_model = ["/models/bird-model/audioModel.keras"]
 
     return args
 
