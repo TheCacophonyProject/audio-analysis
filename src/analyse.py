@@ -16,6 +16,9 @@ import numpy as np
 from model import Model
 from logs import init_logging
 
+# data files live next to this script, find them wherever it is run from
+SRC_DIR = Path(__file__).resolve().parent
+
 
 def calc_cacophony_index(tracks, length):
     version = "1.0"
@@ -307,7 +310,7 @@ def merge_neighbours(square, species_meta):
 
 def species_by_location(rec_metadata):
 
-    species_file = Path("./src/ebird_species.json")
+    species_file = SRC_DIR / "ebird_species.json"
     if species_file.exists():
         with species_file.open("r") as f:
             species_data = json.load(f)
@@ -329,7 +332,7 @@ def species_by_location(rec_metadata):
                 species_list.update(species_info["species"])
         species_list = list(species_list)
     else:
-        species_square_file = Path("./src/ebird_species_per_square.json")
+        species_square_file = SRC_DIR / "ebird_species_per_square.json"
         lat = location_data.get("lat")
         lng = location_data.get("lng")
         if species_square_file.exists():
