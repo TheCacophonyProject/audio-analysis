@@ -24,9 +24,7 @@ def hz_to_mel(frequencies, break_freq):
 
 
 def mel_frequencies(n_mels, fmin, fmax, break_freq):
-    mels = np.linspace(
-        hz_to_mel(fmin, break_freq), hz_to_mel(fmax, break_freq), n_mels
-    )
+    mels = np.linspace(hz_to_mel(fmin, break_freq), hz_to_mel(fmax, break_freq), n_mels)
     return break_freq * (10.0 ** (mels / get_mel_multiplier(break_freq)) - 1.0)
 
 
