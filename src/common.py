@@ -87,7 +87,7 @@ def load_audio_file_as_numpy_array(source_file_name, sample_rate):
 
     args = shlex.split(command)
     p = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    (stdout, stderr) = p.communicate()
+    stdout, stderr = p.communicate()
 
     result = numpy.frombuffer(stdout, dtype=numpy.dtype("<f"))
     if channel_count != 1:
