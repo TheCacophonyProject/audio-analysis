@@ -289,65 +289,6 @@ def get_spect(
     return mel
 
 
-def load_model_meta(model_path):
-    if model_path.is_file():
-        meta_file = model_path.parent / "metadata.txt"
-    else:
-        meta_file = model_path / "metadata.txt"
-
-    with open(meta_file, "r") as f:
-        meta = json.load(f)
-    return meta
-
-
-def load_model(model_path, meta):
-    try:
-        #     if model_path.is_file():
-        #         meta_file = model_path.parent / "metadata.txt"
-        #     else:
-        #         meta_file = model_path / "metadata.txt"
-
-        #     with open(meta_file, "r") as f:
-        #         meta = json.load(f)
-
-        model_path = Path(model_path)
-        # raw audio in, the model makes its own mel
-        mel_in_model = meta.get("mel_in_model", False)
-        if mel_in_model:
-            from mellayers import CUSTOM_OBJECTS
-
-            if meta.get("pcen", False):
-                raise ValueError(f"{model_path} uses PCEN, which isn't supported")
-            logging.info("Loading %s, raw audio input", str(model_path))
-            # keras uses a registered class (MagTransform above has the same
-            # name) before load_model's custom_objects, so register these
-            # while loading and put the old ones back after
-            registered = tf.keras.utils.get_custom_objects()
-            saved = {k: registered[k] for k in CUSTOM_OBJECTS if k in registered}
-            registered.update(CUSTOM_OBJECTS)
-            try:
-                return tf.keras.models.load_model(str(model_path), compile=False)
-            finally:
-                for k in CUSTOM_OBJECTS:
-                    registered.pop(k, None)
-                registered.update(saved)
-        # tensorflow being difficult about custom layers
-        if meta.get("magv2", True):
-            from magtransformv2 import MagTransform
-        else:
-            from magtransform import MagTransform
-
-        logging.info("Loading %s", str(model_path))
-        model = tf.keras.models.load_model(
-            str(model_path),
-        )
-
-    except Exception as e:
-        logging.info("Could not load model", exc_info=True)
-        raise e
-    return model
-
-
 def get_chirp_samples(rec_data, tracks, sr=32000, stride=1, length=5):
     start = 0
 
@@ -464,26 +405,19 @@ def classify(file, models, analyse_tracks, meta_data=None):
 
     pre_models = []
     mean_models = []
-    for model_file in models:
-        meta = load_model_meta(Path(model_file))
-        if meta.get("pre_model", False):
-            pre_models.append((model_file, meta))
+    for model in models:
+        if model.pre_model:
+            pre_models.append(model)
         else:
-            mean_models.append((model_file, meta))
+            mean_models.append(model)
 
     grouped_models = [mean_models]
     if len(pre_models) > 0:
         grouped_models.append(pre_models)
-    for model_group in grouped_models:
-        predict_models = []
-        if len(model_group) > 1:
+    for predict_models in grouped_models:
+        if len(predict_models) > 1:
             logging.info("Meaning predictions as have multiple models")
-        for model_f in model_group:
-            meta = model_f[1]
-            model = load_model(Path(model_f[0]), meta)
-            predict_models.append((model, meta))
-
-        meta = predict_models[0][1]
+        meta = predict_models[0].meta
         filter_freqs = meta.get("filter_freq", False)
         filter_below = meta.get("filter_below", None)
 
@@ -536,7 +470,7 @@ def classify(file, models, analyse_tracks, meta_data=None):
         if mel_in_model:
             # 3s windows of raw audio, the overlap the training's predicttracks uses
             # not raw_length, that's the recording length classify returns
-            window_length = predict_models[0][0].input_shape[1] / sr
+            window_length = predict_models[0].model.input_shape[1] / sr
             window_stride = window_length - meta.get("window_overlap", 1.0)
             data = load_raw_samples(
                 frames, sr, tracks, window_length, window_stride, fmin, fmax
@@ -586,8 +520,8 @@ def classify(file, models, analyse_tracks, meta_data=None):
                 d = np.repeat(d, 3, -1)
 
             all_predictions = []
-            for model, _ in predict_models:
-                predictions = model.predict(np.array(d))
+            for model in predict_models:
+                predictions = model.model.predict(np.array(d))
                 all_predictions.append(predictions)
 
             if len(all_predictions) > 0:
