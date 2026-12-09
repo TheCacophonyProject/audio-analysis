@@ -24,6 +24,10 @@ def parse_args():
         help="Path to bird model",
     )
 
+    from analyse import add_geo_model_args
+
+    add_geo_model_args(parser)
+
     args = parser.parse_args()
     if args.bird_model is None or len(args.bird_model) == 0:
         # the pre model (noise / human first pass) is no longer run by
@@ -38,7 +42,7 @@ def main():
     init_logging()
     args = parse_args()
 
-    service = ClassifyService(args.service_socket, args.bird_model)
+    service = ClassifyService(args.service_socket, args.bird_model, args)
     try:
         service.run()
     except KeyboardInterrupt:
@@ -50,14 +54,16 @@ def main():
 
 
 class ClassifyService:
-    def __init__(self, socket_path, model_files):
+    def __init__(self, socket_path, model_files, args):
         from model import Model
+        from analyse import load_geo_model
 
         self.socket_path = socket_path
         self.models = []
         for model_file in model_files:
             model = Model(model_file)
             self.models.append(model)
+        self.geo_model = load_geo_model(args)
 
     def run(self):
         logging.info("Running on %s", self.socket_path)
@@ -76,12 +82,12 @@ class ClassifyService:
             connection, client_address = sock.accept()
             t = threading.Thread(
                 target=classify_job,
-                args=(self.models, connection, client_address),
+                args=(self.models, self.geo_model, connection, client_address),
             )
             t.start()
 
 
-def classify_job(models, clientsocket, addr):
+def classify_job(models, geo_model, clientsocket, addr):
     from analyse import species_identify, RoundFloats
 
     try:
@@ -102,7 +108,7 @@ def classify_job(models, clientsocket, addr):
         logging.info("Classifying %s", job)
         metadata = {}
         metadata["analysis_result"] = species_identify(
-            job.file, models, job.analyse_tracks
+            job.file, models, job.analyse_tracks, geo_model
         )
 
         response = clientsocket.sendall(json.dumps(metadata, cls=RoundFloats).encode())

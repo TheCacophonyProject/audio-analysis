@@ -32,6 +32,15 @@ RUN mkdir /models/bird-model -p
 RUN wget "https://github.com/TheCacophonyProject/AI-Model/releases/download/audio-v$MODEL_VERSION/audioModel.tar"
 RUN tar xzvf audioModel.tar -C /models/bird-model --strip-components=1
 
+# BirdNET+ Geomodel (Apache 2.0) for --geo-model location filtering
+ARG GEOMODEL_VERSION="4.0"
+ARG GEOMODEL_NAME="BirdNET+_Geomodel_V${GEOMODEL_VERSION}_Global_17K"
+RUN mkdir -p /models/geomodel && cd /models/geomodel && \
+  wget -q "https://github.com/birdnet-team/geomodel/releases/download/v${GEOMODEL_VERSION}/${GEOMODEL_NAME}_FP16.tflite" && \
+  wget -q "https://github.com/birdnet-team/geomodel/releases/download/v${GEOMODEL_VERSION}/${GEOMODEL_NAME}_Labels.txt" && \
+  wget -q "https://github.com/birdnet-team/geomodel/releases/download/v${GEOMODEL_VERSION}/SHA256SUMS.txt" && \
+  grep -E "_FP16.tflite|_Labels.txt" SHA256SUMS.txt | sha256sum -c - && rm SHA256SUMS.txt
+
 RUN mkdir -p /etc/cacophony
 COPY ready.sh .
 COPY src /src

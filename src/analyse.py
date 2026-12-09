@@ -131,7 +131,7 @@ def get_chirps(tracks, bird_labels, signals):
     return chirps
 
 
-def species_identify(file_name, bird_models, analyse_tracks):
+def species_identify(file_name, bird_models, analyse_tracks, geo_model=None):
     labels = []
     result = {}
     meta_file = Path(file_name).with_suffix(".txt")
@@ -148,7 +148,7 @@ def species_identify(file_name, bird_models, analyse_tracks):
             tracks, length, signals, raw_length, bird_labels = classify_res
 
             if meta_data is not None:
-                filter_by_location(meta_data, tracks)
+                filter_by_location(meta_data, tracks, geo_model)
 
             for t in tracks:
                 t.set_master_tag()
@@ -180,8 +180,11 @@ def species_identify(file_name, bird_models, analyse_tracks):
     return result
 
 
-def filter_by_location(meta_data, tracks):
-    observed_species, region_code = species_by_location(meta_data)
+def filter_by_location(meta_data, tracks, geo_model=None):
+    if geo_model is not None:
+        observed_species, region_code = species_by_geomodel(meta_data, geo_model)
+    else:
+        observed_species, region_code = species_by_location(meta_data)
     if region_code is not None:
         logging.debug(
             "Matching to region code %s species list %s",
@@ -199,12 +202,8 @@ def filter_by_location(meta_data, tracks):
                 if model_result.raw_prediction is not None:
                     predictions = [prediction.raw_prediction]
                 for prediction in predictions:
-                    if prediction.ebird_id is None or any(
-                        [
-                            ebird
-                            for ebird in prediction.ebird_id
-                            if ebird in observed_species
-                        ]
+                    if prediction.ebird_id is None or species_allowed(
+                        observed_species, prediction.ebird_id
                     ):
                         accepted_predictions.append(prediction)
                     else:
@@ -308,6 +307,36 @@ def merge_neighbours(square, species_meta):
     return species_per_month
 
 
+def species_allowed(observed_species, ebird_ids):
+    if isinstance(ebird_ids, str):
+        ebird_ids = [ebird_ids]
+    if len(ebird_ids) == 0:
+        # not a bird species (animal, noise, human, insect...), any location
+        return True
+    # the geomodel's AllowedSpecies, which leaves out codes it can't score
+    allows = getattr(observed_species, "allows", None)
+    if allows is not None:
+        return allows(ebird_ids)
+    return any(ebird in observed_species for ebird in ebird_ids)
+
+
+def species_by_geomodel(rec_metadata, geo_model):
+    location_data = rec_metadata.get("location")
+    if location_data is None or location_data.get("lat") is None:
+        logging.info("No location data, using ebird species file")
+        return species_by_location(rec_metadata)
+    from geomodel import recording_week
+
+    lat = location_data["lat"]
+    lng = location_data.get("lng")
+    week = recording_week(rec_metadata)
+    if week is None:
+        logging.info("No recording date, using geomodel species for the whole year")
+    allowed = geo_model.allowed_species(lat, lng, week)
+    logging.info("Geomodel lat %s lng %s week %s %s", lat, lng, week, allowed)
+    return allowed, "geomodel"
+
+
 def species_by_location(rec_metadata):
 
     species_file = SRC_DIR / "ebird_species.json"
@@ -397,6 +426,8 @@ def parse_args():
 
     parser.add_argument("file", help="Audio file to run on")
 
+    add_geo_model_args(parser)
+
     parser.add_argument(
         "--analyse-tracks",
         type=str2bool,
@@ -411,6 +442,47 @@ def parse_args():
         args.bird_model = ["/models/bird-model/audioModel.keras"]
 
     return args
+
+
+DEFAULT_GEO_MODEL = "/models/geomodel/BirdNET+_Geomodel_V4.0_Global_17K_FP16.tflite"
+
+
+def add_geo_model_args(parser):
+    parser.add_argument(
+        "--geo-model",
+        default=DEFAULT_GEO_MODEL,
+        help="BirdNET+ Geomodel .tflite (its _Labels.txt next to it) that "
+        "filters species by location, the default",
+    )
+    parser.add_argument(
+        "--species-json",
+        action="store_true",
+        help="Filter species by location with the ebird species json files "
+        "(ebird_species.json, ebird_species_per_square.json) instead of the "
+        "geomodel",
+    )
+    parser.add_argument(
+        "--geo-threshold",
+        type=float,
+        default=0.1,
+        help="Lowest geomodel score for a species to count as expected, "
+        "geomodel.SPECIES_THRESHOLDS sets some species lower (morepork)",
+    )
+
+
+def load_geo_model(args):
+    if args.species_json:
+        logging.info("Filtering by the ebird species files")
+        return None
+    if not Path(args.geo_model).exists():
+        logging.warning(
+            "No geomodel at %s, filtering by the ebird species files",
+            args.geo_model,
+        )
+        return None
+    from geomodel import GeoModel
+
+    return GeoModel(args.geo_model, threshold=args.geo_threshold)
 
 
 def str2bool(v):
@@ -434,7 +506,8 @@ def main():
     for model_file in args.bird_model:
         model = Model(model_file)
         models.append(model)
-    summary = species_identify(args.file, models, args.analyse_tracks)
+    geo_model = load_geo_model(args)
+    summary = species_identify(args.file, models, args.analyse_tracks, geo_model)
 
     t1 = time.time()
 
