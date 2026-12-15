@@ -23,6 +23,18 @@ def parse_args():
         action="append",
         help="Path to bird model",
     )
+    parser.add_argument(
+        "--split-long-tracks",
+        type=str2bool,
+        default=False,
+        help="Split tracks longer than 6 seconds into equal length tracks",
+    )
+    parser.add_argument(
+        "--tracks-by-prediction",
+        type=str2bool,
+        default=False,
+        help="Split and trim tracks by the per window predictions over threshold",
+    )
 
     from analyse import add_geo_model_args
 
@@ -42,7 +54,13 @@ def main():
     init_logging()
     args = parse_args()
 
-    service = ClassifyService(args.service_socket, args.bird_model, args)
+    service = ClassifyService(
+        args.service_socket,
+        args.bird_model,
+        args,
+        split_long_tracks=args.split_long_tracks,
+        tracks_by_prediction=args.tracks_by_prediction,
+    )
     try:
         service.run()
     except KeyboardInterrupt:
@@ -54,10 +72,19 @@ def main():
 
 
 class ClassifyService:
-    def __init__(self, socket_path, model_files, args):
+    def __init__(
+        self,
+        socket_path,
+        model_files,
+        args,
+        split_long_tracks=False,
+        tracks_by_prediction=False,
+    ):
         from model import Model
         from analyse import load_geo_model
 
+        self.split_long_tracks = split_long_tracks
+        self.tracks_by_prediction = tracks_by_prediction
         self.socket_path = socket_path
         self.models = []
         for model_file in model_files:
@@ -82,12 +109,26 @@ class ClassifyService:
             connection, client_address = sock.accept()
             t = threading.Thread(
                 target=classify_job,
-                args=(self.models, self.geo_model, connection, client_address),
+                args=(
+                    self.models,
+                    self.geo_model,
+                    connection,
+                    client_address,
+                    self.split_long_tracks,
+                    self.tracks_by_prediction,
+                ),
             )
             t.start()
 
 
-def classify_job(models, geo_model, clientsocket, addr):
+def classify_job(
+    models,
+    geo_model,
+    clientsocket,
+    addr,
+    split_long_tracks=False,
+    tracks_by_prediction=False,
+):
     from analyse import species_identify, RoundFloats
 
     try:
@@ -108,7 +149,12 @@ def classify_job(models, geo_model, clientsocket, addr):
         logging.info("Classifying %s", job)
         metadata = {}
         metadata["analysis_result"] = species_identify(
-            job.file, models, job.analyse_tracks, geo_model
+            job.file,
+            models,
+            job.analyse_tracks,
+            geo_model,
+            split_long_tracks=split_long_tracks,
+            tracks_by_prediction=tracks_by_prediction,
         )
 
         response = clientsocket.sendall(json.dumps(metadata, cls=RoundFloats).encode())

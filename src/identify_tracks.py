@@ -8,7 +8,7 @@ import json
 import audioread.ffdec  # Use ffmpeg decoder
 import math
 from custommel import mel_spec
-from mellayers import load_raw_samples
+from mellayers import load_raw_samples, windows as mel_windows
 import cv2
 
 CALL_LENGTH = 1
@@ -346,13 +346,19 @@ def yamn_embeddings(file, stride=1):
     return np.array(embeddings), len(rec_data) / sr
 
 
+def get_nfft(sr):
+    # closest power of 2 to sr // 10 (4096 at 48kHz)
+    return int(math.pow(2, round(math.log2(sr // 10))))
+
+
 def get_end(frames, sr):
     hop_length = 281
-    spectogram = np.abs(librosa.stft(frames, n_fft=sr // 10, hop_length=hop_length))
+    n_fft = get_nfft(sr)
+    spectogram = np.abs(librosa.stft(frames, n_fft=n_fft, hop_length=hop_length))
     mel = mel_spec(
         spectogram,
         sr,
-        sr // 10,
+        n_fft,
         hop_length,
         120,
         50,
@@ -375,7 +381,14 @@ def get_end(frames, sr):
     return file_length
 
 
-def classify(file, models, analyse_tracks, meta_data=None):
+def classify(
+    file,
+    models,
+    analyse_tracks,
+    meta_data=None,
+    split_long_tracks=False,
+    tracks_by_prediction=False,
+):
     frames, sr = load_recording(file)
     raw_length = len(frames) / sr
     length = get_end(frames, sr)
@@ -396,9 +409,13 @@ def classify(file, models, analyse_tracks, meta_data=None):
     else:
         tracks = [s.copy() for s in signals]
 
-        tracks = get_tracks_from_signals(tracks, length)
+        tracks = get_tracks_from_signals(tracks, length, split_long_tracks)
     if len(tracks) == 0:
         return [], length, [], raw_length, []
+    if analyse_tracks and tracks_by_prediction:
+        # keep human made tracks (and their ids) as they are
+        logging.info("Not splitting tracks by prediction as analysing existing tracks")
+        tracks_by_prediction = False
     track_data = None
     mel_data = None
     bird_labels = set()
@@ -467,6 +484,14 @@ def classify(file, models, analyse_tracks, meta_data=None):
         if meta.get("threshold") is None and meta.get("thresholds"):
             label_thresholds = meta["thresholds"]
             prob_thresh = 0.5
+        window_thresholds = [
+            (
+                prob_thresh
+                if label_thresholds is None
+                else label_thresholds.get(model_ebird_labels[i], prob_thresh)
+            )
+            for i in range(len(labels))
+        ]
         if mel_in_model:
             # 3s windows of raw audio, the overlap the training's predicttracks uses
             # not raw_length, that's the recording length classify returns
@@ -510,9 +535,6 @@ def classify(file, models, analyse_tracks, meta_data=None):
         if len(data) == 0:
             return [], length, [], raw_length, []
 
-        bird_indexes = []
-        for i, l in enumerate(labels):
-            bird_indexes.append(l not in NON_BIRD)
         for d, t in zip(data, tracks):
             if len(d) == 0:
                 continue
@@ -524,10 +546,36 @@ def classify(file, models, analyse_tracks, meta_data=None):
                 predictions = model.model.predict(np.array(d))
                 all_predictions.append(predictions)
 
-            if len(all_predictions) > 0:
-                predictions = np.mean(all_predictions, axis=0)
-            else:
-                predictions = all_predictions[0]
+            # mean across models (ensemble), still one row per window
+            predictions = np.mean(all_predictions, axis=0)
+            if tracks_by_prediction:
+                if mel_in_model:
+                    window_times = [
+                        (max(w_start, t.start), min(w_end, t.end))
+                        for w_start, w_end in mel_windows(
+                            t.start, t.end, window_length, window_stride, raw_length
+                        )
+                    ]
+                else:
+                    window_times = get_window_times(
+                        t, len(predictions), segment_length, segment_stride
+                    )
+                t.window_predictions.append(
+                    WindowPredictions(
+                        model_name,
+                        pre_model,
+                        labels,
+                        ebird_ids,
+                        window_thresholds,
+                        predictions,
+                        window_times,
+                        multi_label=multi_label,
+                        bird_min_labels=bird_min_labels,
+                        bird_min_score=bird_min_score,
+                    )
+                )
+                continue
+
             prediction = np.mean(predictions, axis=0)
             max_p = None
             result = ModelResult(model_name, pre_model)
@@ -580,7 +628,314 @@ def classify(file, models, analyse_tracks, meta_data=None):
                     labels[max_p[0]], max_p[1], ebird_id, clarity
                 )
 
+    # when tracks_by_prediction tracks hold window_predictions only, call
+    # split_tracks_by_prediction (after any location filtering) to make results
     return tracks, length, signals, raw_length, list(bird_labels)
+
+
+class WindowPredictions:
+    # per window predictions of one model (group) over a track
+    def __init__(
+        self,
+        model_name,
+        pre_model,
+        labels,
+        ebird_ids,
+        thresholds,
+        predictions,
+        times,
+        multi_label=False,
+        bird_min_labels=0,
+        bird_min_score=0.2,
+    ):
+        self.model_name = model_name
+        self.pre_model = pre_model
+        self.labels = list(labels)
+        self.ebird_ids = None if ebird_ids is None else list(ebird_ids)
+        # a threshold per label (or one for all)
+        self.thresholds = np.broadcast_to(
+            np.asarray(thresholds, dtype=float), (len(self.labels),)
+        ).copy()
+        self.predictions = np.asarray(predictions, dtype=float)
+        # list of (start, end) in recording seconds, one per prediction row
+        self.times = times
+        self.multi_label = multi_label
+        self.bird_min_labels = bird_min_labels
+        self.bird_min_score = bird_min_score
+        # label indexes filtered out by location
+        self.filtered = set()
+        self.prepared = False
+
+    def filter_labels(self, filtered):
+        self.filtered = set(filtered)
+        self.prepared = False
+
+    def add_bird_label(self):
+        if "bird" in self.labels:
+            return self.labels.index("bird")
+        self.labels.append("bird")
+        if self.ebird_ids is not None:
+            self.ebird_ids.append(None)
+        self.thresholds = np.append(self.thresholds, self.bird_min_score)
+        self.predictions = np.concatenate(
+            [self.predictions, np.zeros((len(self.predictions), 1))], axis=1
+        )
+        return len(self.labels) - 1
+
+    def prepare(self):
+        """Works out, after location filtering, which labels each window is over
+        threshold for (self.over), with the confidence (self.confidence) and
+        threshold used (self.threshold_used) for each window and label.
+        Filtered species never count, their confidence goes to generic bird.
+        As the mean predictions do, multi label models count a window as bird
+        when no named bird passes but bird_min_labels score bird_min_score"""
+        if self.prepared:
+            return
+        filtered = sorted(self.filtered)
+        use_bird_min = self.multi_label and self.bird_min_labels
+        if len(filtered) > 0 or use_bird_min:
+            bird_i = self.add_bird_label()
+        n = len(self.predictions)
+        confidence = self.predictions.copy()
+        over = confidence >= self.thresholds
+        threshold_used = np.tile(self.thresholds, (n, 1))
+        self.filtered_over = np.zeros_like(over)
+        self.filtered_over[:, filtered] = over[:, filtered]
+        over[:, filtered] = False
+
+        if len(filtered) > 0:
+            boost = np.max(
+                np.where(
+                    self.filtered_over[:, filtered], confidence[:, filtered], 0
+                ),
+                axis=1,
+            )
+            boosted = boost > 0
+            confidence[boosted, bird_i] = np.maximum(
+                confidence[boosted, bird_i], boost[boosted]
+            )
+            over[boosted, bird_i] = True
+
+        if use_bird_min:
+            named = [
+                i
+                for i, label in enumerate(self.labels)
+                if label not in NON_BIRD and label != "bird"
+            ]
+            if len(named) > 0:
+                scores = self.predictions[:, named]
+                passing = scores >= self.bird_min_score
+                rule = (
+                    ~np.any(over[:, named], axis=1)
+                    & (np.sum(passing, axis=1) >= self.bird_min_labels)
+                    & ~over[:, bird_i]
+                )
+                best = np.max(np.where(passing, scores, 0), axis=1)
+                confidence[rule, bird_i] = np.maximum(
+                    confidence[rule, bird_i], best[rule]
+                )
+                over[rule, bird_i] = True
+                threshold_used[rule, bird_i] = self.bird_min_score
+
+        self.confidence = confidence
+        self.over = over
+        self.threshold_used = threshold_used
+        self.prepared = True
+
+    def windows_in(self, start, end):
+        # windows centred inside start - end, or the closest one
+        mids = np.array([(s + e) / 2 for s, e in self.times])
+        inside = np.flatnonzero((mids >= start) & (mids <= end))
+        if len(inside) == 0:
+            inside = [int(np.argmin(np.abs(mids - (start + end) / 2)))]
+        return list(inside)
+
+
+def get_window_times(track, n_windows, segment_length, stride):
+    # mirrors the windows load_samples takes over a track
+    times = []
+    for i in range(n_windows):
+        start = track.start + i * stride
+        end = min(start + segment_length, track.end)
+        times.append((start, max(start, end)))
+    return times
+
+
+def add_window_result(track, window_preds, indexes, only_labels=None):
+    """Adds a model result to track from the given windows, each label's
+    confidence is its best window over threshold, not the mean.
+    only_labels: label indexes to tag with, others over threshold are ignored"""
+    wp = window_preds
+    result = ModelResult(wp.model_name, wp.pre_model)
+    track.results.append(result)
+    indexes = np.array(indexes)
+    confidence = wp.confidence[indexes]
+    over = wp.over[indexes]
+    best = np.max(confidence, axis=0)
+    ordered = np.sort(best)
+    clarity = ordered[-1] - ordered[-2] if len(ordered) > 1 else ordered[-1]
+
+    def ebird_id(i):
+        return None if wp.ebird_ids is None else wp.ebird_ids[i]
+
+    for i in range(len(wp.labels)):
+        if not np.any(over[:, i]):
+            continue
+        if only_labels is not None and i not in only_labels:
+            continue
+        result.add_prediction(
+            wp.labels[i],
+            float(np.max(confidence[over[:, i], i])),
+            ebird_id(i),
+            clarity,
+            threshold_used=float(np.min(wp.threshold_used[indexes][over[:, i], i])),
+        )
+    # filtered species are still listed, marked filtered
+    filtered_over = wp.filtered_over[indexes]
+    for i in sorted(wp.filtered):
+        if not np.any(filtered_over[:, i]):
+            continue
+        result.add_prediction(
+            wp.labels[i],
+            float(np.max(wp.predictions[indexes][filtered_over[:, i], i])),
+            ebird_id(i),
+            clarity,
+            threshold_used=float(wp.thresholds[i]),
+        )
+        result.predictions[-1].filtered = True
+
+    if not any(not p.filtered for p in result.predictions):
+        # use best window, never a filtered species
+        candidates = [i for i in range(len(wp.labels)) if i not in wp.filtered]
+        if len(candidates) > 0:
+            i = max(candidates, key=lambda i: best[i])
+            result.raw_prediction = Prediction(
+                wp.labels[i], float(best[i]), ebird_id(i), clarity
+            )
+
+
+def get_label_runs(window_preds):
+    # one run per label per stretch of consecutive windows over threshold
+    # returns list of (label index, [window indexes])
+    window_preds.prepare()
+    labels = window_preds.labels
+    over = window_preds.over
+    specific = np.array([l != "bird" for l in labels])
+    # windows where only the generic bird label is over threshold
+    bird_only = np.zeros(len(over), dtype=bool)
+    if "bird" in labels:
+        bird_only = over[:, labels.index("bird")] & ~np.any(over[:, specific], axis=1)
+
+    runs = []
+    bridged = np.zeros(len(over), dtype=bool)
+    for label_i, label in enumerate(labels):
+        if label == "bird":
+            continue
+        current = None
+        pending = []
+        for w in range(len(over)):
+            if over[w, label_i]:
+                if current is None:
+                    current = [w]
+                    runs.append((label_i, current))
+                else:
+                    # bird only windows between windows of this label join the run
+                    current.extend(pending)
+                    bridged[pending] = True
+                    current.append(w)
+                pending = []
+            elif current is not None and bird_only[w]:
+                pending.append(w)
+            else:
+                current = None
+                pending = []
+
+    if "bird" in labels:
+        bird_i = labels.index("bird")
+        current = None
+        for w in range(len(over)):
+            if bird_only[w] and not bridged[w]:
+                if current is None:
+                    current = [w]
+                    runs.append((bird_i, current))
+                else:
+                    current.append(w)
+            else:
+                current = None
+    return runs
+
+
+def split_tracks_by_prediction(tracks):
+    new_tracks = []
+    for t in tracks:
+        if len(t.window_predictions) == 0:
+            new_tracks.append(t)
+            continue
+        for wp in t.window_predictions:
+            wp.prepare()
+        # the main (non pre) model decides how the track is split
+        driver = next(
+            (wp for wp in t.window_predictions if not wp.pre_model),
+            t.window_predictions[0],
+        )
+        times = driver.times
+        runs = []
+        for label_i, indexes in get_label_runs(driver):
+            bounds = (times[indexes[0]][0], times[indexes[-1]][1])
+            runs.append((bounds, label_i, indexes))
+        # generic bird tracks don't overlap specific tracks
+        # i.e. blackbird 0-3 and bird 1.5-6 becomes bird 3-6
+        specific_bounds = [b for b, l, _ in runs if driver.labels[l] != "bird"]
+        trimmed = []
+        for (start, end), label_i, indexes in runs:
+            if driver.labels[label_i] == "bird":
+                for s_start, s_end in specific_bounds:
+                    if s_start <= start < s_end:
+                        start = s_end
+                    if s_start < end <= s_end:
+                        end = s_start
+                if end <= start:
+                    continue
+            trimmed.append(((start, end), label_i, indexes))
+        # labels whose runs share the same start and end become one track
+        by_bounds = {}
+        for bounds, label_i, indexes in trimmed:
+            by_bounds.setdefault(bounds, []).append((label_i, indexes))
+
+        if len(by_bounds) == 0:
+            # nothing over threshold, keep whole track with its best window
+            sub = t.copy()
+            sub.track_id = t.track_id
+            for wp in t.window_predictions:
+                add_window_result(sub, wp, list(range(len(wp.times))))
+            new_tracks.append(sub)
+            continue
+
+        logging.debug(
+            "Track %s-%s by prediction %s",
+            t.start,
+            t.end,
+            [
+                (round(b[0], 1), round(b[1], 1), [driver.labels[r[0]] for r in runs])
+                for b, runs in by_bounds.items()
+            ],
+        )
+        for (start, end), runs in sorted(by_bounds.items()):
+            sub = t.copy()
+            sub.start = start
+            sub.end = end
+            sub.track_id = t.track_id
+            run_windows = sorted(set(w for _, indexes in runs for w in indexes))
+            for wp in t.window_predictions:
+                if wp is driver:
+                    # each label's confidence is its best window in its run
+                    add_window_result(
+                        sub, wp, run_windows, only_labels=[r[0] for r in runs]
+                    )
+                else:
+                    add_window_result(sub, wp, wp.windows_in(start, end))
+            new_tracks.append(sub)
+    return new_tracks
 
 
 # sure prediction from master model
@@ -814,7 +1169,7 @@ def merge_signals(signals):
     return signals, something_merged
 
 
-def get_tracks_from_signals(signals, end):
+def get_tracks_from_signals(signals, end, split_long_tracks=False):
     # probably a much more efficient way of doing this
     # just keep merging until there are no more valid merges
     merged = True
@@ -865,6 +1220,8 @@ def get_tracks_from_signals(signals, end):
     for s in to_delete:
         signals.remove(s)
 
+    if not split_long_tracks:
+        return signals
     final_signals = []
     for s in signals:
         if s.length > max_length:
@@ -978,6 +1335,8 @@ class Signal:
         self.master_model = None
         self.master_below_thresh = True
         self.track_id = None
+        # per window predictions, only kept when splitting tracks by prediction
+        self.window_predictions = []
         # self.model = None
         # self.labels = None
         # self.confidences = None

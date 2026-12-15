@@ -6,7 +6,13 @@
 import sys
 import time
 
-from identify_tracks import classify, get_max_chirps, NON_BIRD, segment_overlap
+from identify_tracks import (
+    classify,
+    get_max_chirps,
+    NON_BIRD,
+    segment_overlap,
+    split_tracks_by_prediction,
+)
 import math
 from pathlib import Path
 import argparse
@@ -131,7 +137,14 @@ def get_chirps(tracks, bird_labels, signals):
     return chirps
 
 
-def species_identify(file_name, bird_models, analyse_tracks, geo_model=None):
+def species_identify(
+    file_name,
+    bird_models,
+    analyse_tracks,
+    geo_model=None,
+    split_long_tracks=False,
+    tracks_by_prediction=False,
+):
     labels = []
     result = {}
     meta_file = Path(file_name).with_suffix(".txt")
@@ -142,13 +155,23 @@ def species_identify(file_name, bird_models, analyse_tracks, geo_model=None):
             meta_data = json.load(f)
 
     if bird_models is not None:
-        classify_res = classify(file_name, bird_models, analyse_tracks, meta_data)
+        classify_res = classify(
+            file_name,
+            bird_models,
+            analyse_tracks,
+            meta_data,
+            split_long_tracks=split_long_tracks,
+            tracks_by_prediction=tracks_by_prediction,
+        )
         if classify_res is not None:
 
             tracks, length, signals, raw_length, bird_labels = classify_res
 
             if meta_data is not None:
                 filter_by_location(meta_data, tracks, geo_model)
+            if tracks_by_prediction:
+                # after location filtering so filtered species don't make tracks
+                tracks = split_tracks_by_prediction(tracks)
 
             for t in tracks:
                 t.set_master_tag()
@@ -191,6 +214,7 @@ def filter_by_location(meta_data, tracks, geo_model=None):
             region_code,
             observed_species,
         )
+        filter_window_predictions(tracks, observed_species)
         for track in tracks:
             for model_result in track.results:
                 if len(model_result.predictions) == 0:
@@ -247,6 +271,26 @@ def filter_by_location(meta_data, tracks, geo_model=None):
                             threshold_used,
                             normalize_confidence=False,
                         )
+
+
+def filter_window_predictions(tracks, observed_species):
+    # same rule as below but before tracks are split by prediction
+    for track in tracks:
+        for window_preds in track.window_predictions:
+            if window_preds.ebird_ids is None:
+                continue
+            filtered = []
+            for i, ebird_ids in enumerate(window_preds.ebird_ids):
+                if ebird_ids is None:
+                    continue
+                if not species_allowed(observed_species, ebird_ids):
+                    filtered.append(i)
+            if len(filtered) > 0:
+                logging.info(
+                    "Region filtering %s",
+                    [window_preds.labels[i] for i in filtered],
+                )
+            window_preds.filter_labels(filtered)
 
 
 def find_square(squares, lng, lat):
@@ -434,6 +478,7 @@ def parse_args():
         default=False,
         help="Classify human made tracks marked with classify flag, in metadata file",
     )
+    add_track_args(parser)
 
     args = parser.parse_args()
     if args.bird_model is None or len(args.bird_model) == 0:
@@ -485,6 +530,22 @@ def load_geo_model(args):
     return GeoModel(args.geo_model, threshold=args.geo_threshold)
 
 
+def add_track_args(parser):
+    parser.add_argument(
+        "--split-long-tracks",
+        type=str2bool,
+        default=False,
+        help="Split tracks longer than 6 seconds into equal length tracks",
+    )
+    parser.add_argument(
+        "--tracks-by-prediction",
+        type=str2bool,
+        default=False,
+        help="Split and trim tracks by the per window predictions over threshold, "
+        "using the max window confidence instead of the mean",
+    )
+
+
 def str2bool(v):
     if isinstance(v, bool):
         return v
@@ -507,7 +568,14 @@ def main():
         model = Model(model_file)
         models.append(model)
     geo_model = load_geo_model(args)
-    summary = species_identify(args.file, models, args.analyse_tracks, geo_model)
+    summary = species_identify(
+        args.file,
+        models,
+        args.analyse_tracks,
+        geo_model,
+        split_long_tracks=args.split_long_tracks,
+        tracks_by_prediction=args.tracks_by_prediction,
+    )
 
     t1 = time.time()
 
