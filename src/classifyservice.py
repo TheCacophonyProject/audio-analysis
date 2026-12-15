@@ -32,7 +32,7 @@ def parse_args():
     parser.add_argument(
         "--tracks-by-prediction",
         type=str2bool,
-        default=False,
+        default=True,
         help="Split and trim tracks by the per window predictions over threshold",
     )
 
@@ -78,7 +78,7 @@ class ClassifyService:
         model_files,
         args,
         split_long_tracks=False,
-        tracks_by_prediction=False,
+        tracks_by_prediction=True,
     ):
         from model import Model
         from analyse import load_geo_model
@@ -127,7 +127,7 @@ def classify_job(
     clientsocket,
     addr,
     split_long_tracks=False,
-    tracks_by_prediction=False,
+    tracks_by_prediction=True,
 ):
     from analyse import species_identify, RoundFloats
 

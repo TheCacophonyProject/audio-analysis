@@ -143,7 +143,7 @@ def species_identify(
     analyse_tracks,
     geo_model=None,
     split_long_tracks=False,
-    tracks_by_prediction=False,
+    tracks_by_prediction=True,
 ):
     labels = []
     result = {}
@@ -540,7 +540,7 @@ def add_track_args(parser):
     parser.add_argument(
         "--tracks-by-prediction",
         type=str2bool,
-        default=False,
+        default=True,
         help="Split and trim tracks by the per window predictions over threshold, "
         "using the max window confidence instead of the mean",
     )

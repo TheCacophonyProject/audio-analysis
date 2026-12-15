@@ -387,7 +387,7 @@ def classify(
     analyse_tracks,
     meta_data=None,
     split_long_tracks=False,
-    tracks_by_prediction=False,
+    tracks_by_prediction=True,
 ):
     frames, sr = load_recording(file)
     raw_length = len(frames) / sr
