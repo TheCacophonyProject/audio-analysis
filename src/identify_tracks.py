@@ -548,18 +548,39 @@ def classify(
 
             # mean across models (ensemble), still one row per window
             predictions = np.mean(all_predictions, axis=0)
-            if tracks_by_prediction:
-                if mel_in_model:
-                    window_times = [
-                        (max(w_start, t.start), min(w_end, t.end))
-                        for w_start, w_end in mel_windows(
-                            t.start, t.end, window_length, window_stride, raw_length
-                        )
-                    ]
-                else:
-                    window_times = get_window_times(
-                        t, len(predictions), segment_length, segment_stride
+            if mel_in_model:
+                window_times = [
+                    (max(w_start, t.start), min(w_end, t.end))
+                    for w_start, w_end in mel_windows(
+                        t.start, t.end, window_length, window_stride, raw_length
                     )
+                ]
+            else:
+                window_times = get_window_times(
+                    t, len(predictions), segment_length, segment_stride
+                )
+
+            confident = [
+                f"window {w} ({w_start:.1f}-{w_end:.1f}s): "
+                + ", ".join(
+                    f"{labels[i]} {window_pred[i]:.0%}"
+                    for i in np.argsort(window_pred)[::-1]
+                    if window_pred[i] > 0.2
+                )
+                for w, (window_pred, (w_start, w_end)) in enumerate(
+                    zip(predictions, window_times)
+                )
+                if np.any(window_pred > 0.2)
+            ]
+            logging.info(
+                "%s track %.1f-%.1fs predictions over 20%%: %s",
+                model_name,
+                t.start,
+                t.end,
+                "; ".join(confident) or "none",
+            )
+
+            if tracks_by_prediction:
                 t.window_predictions.append(
                     WindowPredictions(
                         model_name,

@@ -27,6 +27,22 @@ class Model:
         logging.info("Loading model %s", self.model_path)
         if self.meta is None:
             self.load_model_meta()
+        self._load_model()
+        self.check_labels()
+
+    def check_labels(self):
+        # labels must name each model output, freezemodel.py makes them from
+        # ebird_labels; training metadata has every training label instead
+        labels = self.meta.get("labels")
+        outputs = self.model.output_shape[-1]
+        if labels is not None and len(labels) != outputs:
+            raise ValueError(
+                f"{self.model_path} has {outputs} outputs but its metadata has "
+                f"{len(labels)} labels, run freezemodel.py on it first so labels "
+                "match the model outputs"
+            )
+
+    def _load_model(self):
         try:
             # raw audio in, the model makes its own mel
             if self.meta.get("mel_in_model", False):
