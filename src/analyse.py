@@ -12,10 +12,13 @@ from identify_tracks import (
     NON_BIRD,
     segment_overlap,
     split_tracks_by_prediction,
+    merge_close_tracks,
+    filter_low_frequency,
 )
 import math
 from pathlib import Path
 import argparse
+import functools
 import json
 import logging
 import numpy as np
@@ -144,6 +147,7 @@ def species_identify(
     geo_model=None,
     split_long_tracks=False,
     tracks_by_prediction=True,
+    merge_gap=1.0,
 ):
     labels = []
     result = {}
@@ -169,9 +173,13 @@ def species_identify(
 
             if meta_data is not None:
                 filter_by_location(meta_data, tracks, geo_model)
+            # only some birds call this low
+            filter_low_frequency(tracks)
             if tracks_by_prediction:
                 # after location filtering so filtered species don't make tracks
                 tracks = split_tracks_by_prediction(tracks)
+                # join tracks of the same tags that are close together
+                tracks = merge_close_tracks(tracks, merge_gap)
 
             for t in tracks:
                 t.set_master_tag()
@@ -361,7 +369,24 @@ def species_allowed(observed_species, ebird_ids):
     allows = getattr(observed_species, "allows", None)
     if allows is not None:
         return allows(ebird_ids)
-    return any(ebird in observed_species for ebird in ebird_ids)
+    # the species lists only have species, subspecies and older codes are
+    # matched by their species e.g. comred (2024 a form of) -> redpol1
+    return any(
+        ebird in observed_species or species_code(ebird) in observed_species
+        for ebird in ebird_ids
+    )
+
+
+@functools.lru_cache(maxsize=None)
+def ebird_taxonomy():
+    from geomodel import EbirdTaxonomy
+
+    return EbirdTaxonomy()
+
+
+def species_code(ebird_id):
+    # the eBird species a code reports as, itself if it is one or is unknown
+    return ebird_taxonomy().species_of.get(ebird_id, ebird_id)
 
 
 def species_by_geomodel(rec_metadata, geo_model):
@@ -369,10 +394,16 @@ def species_by_geomodel(rec_metadata, geo_model):
     if location_data is None or location_data.get("lat") is None:
         logging.info("No location data, using ebird species file")
         return species_by_location(rec_metadata)
-    from geomodel import recording_week
+    from geomodel import recording_week, skipped_area
 
     lat = location_data["lat"]
     lng = location_data.get("lng")
+    area = skipped_area(lat, lng)
+    if area is not None:
+        logging.info(
+            "Not using the geomodel in %s, using ebird species file", area
+        )
+        return species_by_location(rec_metadata)
     week = recording_week(rec_metadata)
     if week is None:
         logging.info("No recording date, using geomodel species for the whole year")
@@ -544,6 +575,13 @@ def add_track_args(parser):
         help="Split and trim tracks by the per window predictions over threshold, "
         "using the max window confidence instead of the mean",
     )
+    parser.add_argument(
+        "--merge-gap",
+        type=float,
+        default=1.0,
+        help="With --tracks-by-prediction, merge tracks with the same tags at "
+        "most this many seconds apart, a negative value turns it off",
+    )
 
 
 def str2bool(v):
@@ -575,6 +613,7 @@ def main():
         geo_model,
         split_long_tracks=args.split_long_tracks,
         tracks_by_prediction=args.tracks_by_prediction,
+        merge_gap=args.merge_gap,
     )
 
     t1 = time.time()

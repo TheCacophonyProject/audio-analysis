@@ -1,4 +1,5 @@
 from pathlib import Path
+import copy
 import librosa
 import tensorflow as tf
 import numpy as np
@@ -15,6 +16,39 @@ CALL_LENGTH = 1
 
 DEFAULT_SPECIES = ["kiwi", "whistler", "morepork"]
 NON_BIRD = ["human", "noise", "insect", "animal"]
+# tracks whose top frequency (Hz) is below this can only be the birds in
+# LOW_FREQ_BIRDS (eBird codes) or non birds, nothing else calls that low
+LOW_FREQ_MAX = 1200
+LOW_FREQ_BIRDS = {
+    "morepo2",  # morepork
+    "ausbit1",  # australasian bittern, booms
+    # kiwi, female calls are low and hoarse
+    "kiwi",
+    "kiwi1",
+    "nibkiw1",
+    "okbkiw1",
+    "sobkiw1",
+    "sobkiw2",
+    "sobkiw3",
+    "liskiw1",
+    "grskiw1",
+    "x01059",
+    # ducks, quacks and paradise shelduck honks
+    "duck",
+    "mallar3",
+    "pabduc1",  # grey duck
+    "x00458",
+    "parshe1",
+    "bluduc1",
+    "aussho1",
+    "gretea1",
+    # kereru coos
+    "nezpig2",
+    "nezpig1",
+    "noipig1",
+    "nezpig3",
+    "kakapo2",  # kakapo booms
+}
 SPECIFIC_NOISE = ["insect"]
 
 DEFAULT_BIRDS = ["bird"]
@@ -685,6 +719,10 @@ class WindowPredictions:
         self.bird_min_score = bird_min_score
         # label indexes filtered out by location
         self.filtered = set()
+        # set by filter_low_frequency, only LOW_FREQ_BIRDS and non birds count
+        self.low_frequency = False
+        # label indexes not allowed on a low frequency track
+        self.excluded = set()
         self.prepared = False
 
     def filter_labels(self, filtered):
@@ -758,6 +796,19 @@ class WindowPredictions:
                 over[rule, bird_i] = True
                 threshold_used[rule, bird_i] = self.bird_min_score
 
+        self.excluded = set()
+        if self.low_frequency:
+            self.excluded = {
+                i
+                for i, label in enumerate(self.labels)
+                if not low_freq_allowed(
+                    label, None if self.ebird_ids is None else self.ebird_ids[i]
+                )
+            }
+            excluded = sorted(self.excluded)
+            self.filtered_over[:, excluded] |= over[:, excluded]
+            over[:, excluded] = False
+
         self.confidence = confidence
         self.over = over
         self.threshold_used = threshold_used
@@ -813,12 +864,13 @@ def add_window_result(track, window_preds, indexes, only_labels=None):
         )
     # filtered species are still listed, marked filtered
     filtered_over = wp.filtered_over[indexes]
-    for i in sorted(wp.filtered):
+    not_allowed = wp.filtered | wp.excluded
+    for i in sorted(not_allowed):
         if not np.any(filtered_over[:, i]):
             continue
         result.add_prediction(
             wp.labels[i],
-            float(np.max(wp.predictions[indexes][filtered_over[:, i], i])),
+            float(np.max(confidence[filtered_over[:, i], i])),
             ebird_id(i),
             clarity,
             threshold_used=float(wp.thresholds[i]),
@@ -827,12 +879,38 @@ def add_window_result(track, window_preds, indexes, only_labels=None):
 
     if not any(not p.filtered for p in result.predictions):
         # use best window, never a filtered species
-        candidates = [i for i in range(len(wp.labels)) if i not in wp.filtered]
+        candidates = [i for i in range(len(wp.labels)) if i not in not_allowed]
         if len(candidates) > 0:
             i = max(candidates, key=lambda i: best[i])
             result.raw_prediction = Prediction(
                 wp.labels[i], float(best[i]), ebird_id(i), clarity
             )
+
+
+def low_freq_allowed(label, ebird_ids=None):
+    # a tag a track under LOW_FREQ_MAX can have
+    if label in NON_BIRD or label in LOW_FREQ_BIRDS:
+        return True
+    if isinstance(ebird_ids, str):
+        ebird_ids = [ebird_ids]
+    return any(e in LOW_FREQ_BIRDS for e in ebird_ids or [])
+
+
+def filter_low_frequency(tracks, max_freq=LOW_FREQ_MAX):
+    """Tracks whose top frequency is under max_freq can only be tagged
+    LOW_FREQ_BIRDS or non birds, other tags are marked filtered (they don't
+    become generic bird). Run before split_tracks_by_prediction"""
+    for t in tracks:
+        if t.freq_end >= max_freq:
+            continue
+        for wp in t.window_predictions:
+            wp.low_frequency = True
+            wp.prepared = False
+        for result in t.results:
+            for p in result.predictions:
+                if not low_freq_allowed(p.what, p.ebird_id):
+                    p.filtered = True
+    return tracks
 
 
 def get_label_runs(window_preds):
@@ -957,6 +1035,175 @@ def split_tracks_by_prediction(tracks):
                     add_window_result(sub, wp, wp.windows_in(start, end))
             new_tracks.append(sub)
     return new_tracks
+
+
+def main_result(track):
+    # the main (non pre) model's result
+    results = [r for r in track.results if not r.pre_model] or track.results
+    return results[0] if len(results) > 0 else None
+
+
+def track_tags(track):
+    # the main (non pre) model's unfiltered tags, None if it has none
+    result = main_result(track)
+    if result is None:
+        return None
+    tags = frozenset(p.what for p in result.predictions if not p.filtered)
+    return tags if len(tags) > 0 else None
+
+
+def merged_entry(track):
+    # a track joined by merge_close_tracks, as saved in the metadata
+    entry = track.bounds_meta()
+    result = main_result(track)
+    entry["predictions"] = [
+        {"tag": p.what, "confidence": p.confidence}
+        for p in (result.predictions if result is not None else [])
+        if not p.filtered
+    ]
+    return entry
+
+
+def merge_results(track, other):
+    """Merges other's model results into track's, per model each tag keeps
+    its best confidence"""
+    for other_result in other.results:
+        result = next(
+            (
+                r
+                for r in track.results
+                if r.model == other_result.model
+                and r.pre_model == other_result.pre_model
+            ),
+            None,
+        )
+        if result is None:
+            track.results.append(other_result)
+            continue
+        by_tag = {(p.what, p.filtered): p for p in result.predictions}
+        for p in other_result.predictions:
+            existing = by_tag.get((p.what, p.filtered))
+            if existing is None:
+                result.predictions.append(p)
+                by_tag[(p.what, p.filtered)] = p
+            elif p.confidence > existing.confidence:
+                existing.confidence = p.confidence
+                existing.clarity = p.clarity
+                existing.threshold_used = p.threshold_used
+        if any(not p.filtered for p in result.predictions):
+            result.raw_prediction = None
+        elif other_result.raw_prediction is not None and (
+            result.raw_prediction is None
+            or other_result.raw_prediction.confidence
+            > result.raw_prediction.confidence
+        ):
+            result.raw_prediction = other_result.raw_prediction
+
+
+def split_by_tag(track):
+    """One track per tag of the main model, so each tag merges on its own.
+    The other models' results (pre model) are copied to each"""
+    tags = track_tags(track)
+    if tags is None or len(tags) == 1:
+        return [track]
+    result = main_result(track)
+    tracks = []
+    for tag in sorted(tags):
+        t = track.copy()
+        t.track_id = track.track_id
+        t.merged = copy.deepcopy(track.merged)
+        for r in track.results:
+            r_copy = copy.deepcopy(r)
+            if r is result:
+                r_copy.predictions = [
+                    p for p in r_copy.predictions if p.what == tag or p.filtered
+                ]
+            t.results.append(r_copy)
+        tracks.append(t)
+    return tracks
+
+
+def combine_merged(track, other):
+    """track's merged list with other's, entries of the same time keep both
+    tags. Call before other is merged into track (needs their bounds)"""
+    if len(track.merged) == 0 and len(other.merged) == 0:
+        return []
+    entries = (track.merged or [merged_entry(track)]) + (
+        other.merged or [merged_entry(other)]
+    )
+    combined = {}
+    for entry in entries:
+        key = (entry["begin_s"], entry["end_s"])
+        existing = combined.get(key)
+        if existing is None:
+            combined[key] = copy.deepcopy(entry)
+            continue
+        existing["freq_start"] = min(existing["freq_start"], entry["freq_start"])
+        existing["freq_end"] = max(existing["freq_end"], entry["freq_end"])
+        by_tag = {p["tag"]: p for p in existing["predictions"]}
+        for p in entry["predictions"]:
+            if p["tag"] not in by_tag:
+                existing["predictions"].append(dict(p))
+            elif p["confidence"] > by_tag[p["tag"]]["confidence"]:
+                by_tag[p["tag"]]["confidence"] = p["confidence"]
+    return sorted(combined.values(), key=lambda e: (e["begin_s"], e["end_s"]))
+
+
+def group_same_bounds(tracks):
+    # tracks with the same start and end become one track with all their tags
+    grouped = []
+    by_bounds = {}
+    for t in tracks:
+        if track_tags(t) is None:
+            grouped.append(t)
+            continue
+        first = by_bounds.get((t.start, t.end))
+        if first is None:
+            by_bounds[(t.start, t.end)] = t
+            grouped.append(t)
+            continue
+        first.merged = combine_merged(first, t)
+        first.merge(t)
+        merge_results(first, t)
+    return grouped
+
+
+def merge_close_tracks(tracks, max_gap=1.0):
+    """Merges tracks with the same tag that are within max_gap seconds of
+    each other (or overlap). Tracks with several tags are split into one per
+    tag first, so 0-3 chaffinch + blackbird and 3-6 chaffinch + morepork
+    become chaffinch 0-6, blackbird 0-3 and morepork 3-6. Tracks left with
+    the same start and end are put back together with all their tags.
+    Tracks without tags are left alone"""
+    if max_gap is None or max_gap < 0:
+        return tracks
+    single = [s for t in tracks for s in split_by_tag(t)]
+    merged = []
+    current = {}
+    for t in sorted(single, key=lambda t: t.start):
+        tags = track_tags(t)
+        if tags is None:
+            merged.append(t)
+            continue
+        last = current.get(tags)
+        if last is not None and t.start - last.end <= max_gap:
+            logging.debug(
+                "Merging %s tracks %s-%s and %s-%s",
+                sorted(tags),
+                last.start,
+                last.end,
+                t.start,
+                t.end,
+            )
+            if len(last.merged) == 0:
+                last.merged.append(merged_entry(last))
+            last.merged.extend(t.merged if len(t.merged) > 0 else [merged_entry(t)])
+            last.merge(t)
+            merge_results(last, t)
+            continue
+        current[tags] = t
+        merged.append(t)
+    return group_same_bounds(merged)
 
 
 # sure prediction from master model
@@ -1358,6 +1605,8 @@ class Signal:
         self.track_id = None
         # per window predictions, only kept when splitting tracks by prediction
         self.window_predictions = []
+        # bounds of the tracks merge_close_tracks joined to make this one
+        self.merged = []
         # self.model = None
         # self.labels = None
         # self.confidences = None
@@ -1450,12 +1699,18 @@ class Signal:
     def __str__(self):
         return f"Signal: {self.start}-{self.end} f: {self.freq_start}-{self.freq_end}"
 
+    def bounds_meta(self):
+        return {
+            "begin_s": self.start,
+            "end_s": self.end,
+            "freq_start": self.freq_start,
+            "freq_end": self.freq_end,
+        }
+
     def get_meta(self):
-        meta = {}
-        meta["begin_s"] = self.start
-        meta["end_s"] = self.end
-        meta["freq_start"] = self.freq_start
-        meta["freq_end"] = self.freq_end
+        meta = self.bounds_meta()
+        if len(self.merged) > 0:
+            meta["merged"] = self.merged
         if self.master_tag is not None:
             meta["master_tag"] = {
                 "below_thresh": self.master_below_thresh,

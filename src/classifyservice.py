@@ -35,6 +35,13 @@ def parse_args():
         default=True,
         help="Split and trim tracks by the per window predictions over threshold",
     )
+    parser.add_argument(
+        "--merge-gap",
+        type=float,
+        default=1.0,
+        help="With --tracks-by-prediction, merge tracks with the same tags at "
+        "most this many seconds apart, a negative value turns it off",
+    )
 
     from analyse import add_geo_model_args
 
@@ -60,6 +67,7 @@ def main():
         args,
         split_long_tracks=args.split_long_tracks,
         tracks_by_prediction=args.tracks_by_prediction,
+        merge_gap=args.merge_gap,
     )
     try:
         service.run()
@@ -79,12 +87,14 @@ class ClassifyService:
         args,
         split_long_tracks=False,
         tracks_by_prediction=True,
+        merge_gap=1.0,
     ):
         from model import Model
         from analyse import load_geo_model
 
         self.split_long_tracks = split_long_tracks
         self.tracks_by_prediction = tracks_by_prediction
+        self.merge_gap = merge_gap
         self.socket_path = socket_path
         self.models = []
         for model_file in model_files:
@@ -116,6 +126,7 @@ class ClassifyService:
                     client_address,
                     self.split_long_tracks,
                     self.tracks_by_prediction,
+                    self.merge_gap,
                 ),
             )
             t.start()
@@ -128,6 +139,7 @@ def classify_job(
     addr,
     split_long_tracks=False,
     tracks_by_prediction=True,
+    merge_gap=1.0,
 ):
     from analyse import species_identify, RoundFloats
 
@@ -155,6 +167,7 @@ def classify_job(
             geo_model,
             split_long_tracks=split_long_tracks,
             tracks_by_prediction=tracks_by_prediction,
+            merge_gap=merge_gap,
         )
 
         response = clientsocket.sendall(json.dumps(metadata, cls=RoundFloats).encode())
