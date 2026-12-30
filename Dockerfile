@@ -1,6 +1,6 @@
 FROM tensorflow/tensorflow:2.19.0
 
-ARG MODEL_VERSION="0.9"
+ARG MODEL_VERSION="1.0"
 
 
 RUN apt-get update && apt-get install ffmpeg -y
